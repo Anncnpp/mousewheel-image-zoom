@@ -7,6 +7,8 @@ interface MouseWheelZoomSettings {
     modifierKey: ModifierKey;
     stepSize: number;
     resizeInCanvas: boolean;
+    autoPasteSize: number;
+    enableAutoPaste: boolean;
 }
 
 enum ModifierKey {
@@ -23,6 +25,8 @@ const DEFAULT_SETTINGS: MouseWheelZoomSettings = {
     stepSize: 25,
     initialSize: 500,
     resizeInCanvas: true,
+    autoPasteSize: 280,
+    enableAutoPaste: true,
 }
 
 const CtrlCanvasConflictWarning = "Warning: Using Ctrl as the modifier key conflicts with default canvas zooming behavior when 'Resize in canvas' is enabled. Consider using another modifier key or disabling 'Resize in canvas'.";
@@ -38,6 +42,9 @@ export default class MouseWheelZoomPlugin extends Plugin {
             this.app.workspace.on("window-open", (newWindow: WorkspaceWindow) => this.registerEvents(newWindow.win))
         );
         this.registerEvents(window);
+
+        // Register paste event for auto-sizing images
+        this.registerPasteEvents();
 
         this.addSettingTab(new MouseWheelZoomSettingsTab(this.app, this));
 
@@ -85,6 +92,114 @@ export default class MouseWheelZoomPlugin extends Plugin {
                  // Set the flag in localStorage so the notice doesn't appear again
                  // unless the user clears their localStorage or the key changes.
                  localStorage.setItem(noticeShownKey, 'true');
+        }
+    }
+
+    /**
+     * Register paste and drop events to automatically add size to pasted/dropped images
+     */
+    registerPasteEvents() {
+        // Handle paste events (Ctrl+V)
+        this.registerEvent(
+            this.app.workspace.on("editor-paste", (evt: ClipboardEvent, editor: any, markdownView: MarkdownView) => {
+                if (!this.settings.enableAutoPaste) return;
+                
+                // Use setTimeout to let Obsidian process the paste first
+                setTimeout(() => {
+                    this.handleAutoPasteSize(editor, markdownView);
+                }, 100);
+            })
+        );
+
+        // Handle drop events (drag and drop)
+        this.registerEvent(
+            this.app.workspace.on("editor-drop", (evt: DragEvent, editor: any, markdownView: MarkdownView) => {
+                if (!this.settings.enableAutoPaste) return;
+                
+                // Use setTimeout to let Obsidian process the drop first
+                setTimeout(() => {
+                    this.handleAutoPasteSize(editor, markdownView);
+                }, 100);
+            })
+        );
+    }
+
+    /**
+     * Handle automatic sizing of pasted images
+     * Supports both single and multiple images pasted at once
+     */
+    private async handleAutoPasteSize(editor: any, markdownView: MarkdownView) {
+        if (!markdownView || !markdownView.file) return;
+
+        // Get the selection range or cursor position
+        const cursor = editor.getCursor();
+        const selection = editor.getSelection();
+        
+        // If there's a selection, it means multiple lines might be involved
+        // Otherwise, check a range around the cursor to catch multi-line pastes
+        let startLine = cursor.line;
+        let endLine = cursor.line;
+        
+        if (selection) {
+            // If there's a selection, get its range
+            const from = editor.getCursor("from");
+            const to = editor.getCursor("to");
+            startLine = from.line;
+            endLine = to.line;
+        } else {
+            // For multi-image paste without selection, check a few lines around cursor
+            // This handles the case where Obsidian pastes multiple images on separate lines
+            startLine = Math.max(0, cursor.line - 5);
+            endLine = Math.min(editor.lastLine(), cursor.line + 5);
+        }
+        
+        // Process each line in the range
+        let anyModified = false;
+        
+        for (let lineNum = startLine; lineNum <= endLine; lineNum++) {
+            const line = editor.getLine(lineNum);
+            
+            // Skip lines that don't contain images
+            if (!line.includes('![[') && !line.includes('![](') && !line.includes('![') && !line.includes('](')) {
+                continue;
+            }
+            
+            let newLine = line;
+            let lineModified = false;
+            
+            // Regex patterns for finding images
+            const obsidianImageRegex = /!\[\[([^\]]+)\]\]/g;
+            const markdownImageRegex = /!\[([^\]]*)\]\(([^)]+)\)/g;
+            
+            // Handle Obsidian format images: ![[image.png]]
+            newLine = newLine.replace(obsidianImageRegex, (match: string, imageName: string) => {
+                // Check if it already has a size parameter
+                if (imageName.includes('|')) return match;
+                
+                lineModified = true;
+                return `![[${imageName}|${this.settings.autoPasteSize}]]`;
+            });
+
+            // Handle Markdown format images: ![](image.png)
+            newLine = newLine.replace(markdownImageRegex, (match: string, altText: string, imagePath: string) => {
+                // Check if alt text already contains size (|280)
+                if (altText.includes('|')) return match;
+                
+                lineModified = true;
+                return `![|${this.settings.autoPasteSize}](${imagePath})`;
+            });
+
+            // Update the line if we made changes
+            if (lineModified) {
+                editor.setLine(lineNum, newLine);
+                anyModified = true;
+            }
+        }
+        
+        // Optional: Show a notice if images were auto-sized
+        if (anyModified) {
+            // Uncomment the line below if you want a notification
+            // new Notice(`Auto-sized images to ${this.settings.autoPasteSize}px`);
         }
     }
 
@@ -444,6 +559,32 @@ class MouseWheelZoomSettingsTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					});
 			});
+
+        new Setting(containerEl)
+            .setName('Auto-size pasted images')
+            .setDesc('Automatically add size parameter to images when pasted')
+            .addToggle((toggle) => {
+                toggle.setValue(this.plugin.settings.enableAutoPaste)
+                    .onChange(async (value) => {
+                        this.plugin.settings.enableAutoPaste = value;
+                        await this.plugin.saveSettings();
+                    });
+            });
+
+        new Setting(containerEl)
+            .setName('Auto paste size')
+            .setDesc('Default size for pasted images when auto-sizing is enabled')
+            .addSlider(slider => {
+                slider
+                    .setValue(280)
+                    .setLimits(50, 1000, 10)
+                    .setDynamicTooltip()
+                    .setValue(this.plugin.settings.autoPasteSize)
+                    .onChange(async (value) => {
+                        this.plugin.settings.autoPasteSize = value;
+                        await this.plugin.saveSettings();
+                    });
+            });
 
         this.warningEl = containerEl.createDiv({ cls: 'mousewheel-zoom-warning' });
         this.warningEl.style.display = 'none';
